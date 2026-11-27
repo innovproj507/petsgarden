@@ -97,7 +97,10 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="AgentKit — WhatsApp AI Agent", version="2.0.0", lifespan=lifespan)
+# En produccion no se expone la documentacion interactiva (/docs, /redoc, /openapi.json):
+# le muestra a cualquiera el mapa completo de endpoints del agente.
+_docs = {} if ENVIRONMENT != "production" else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+app = FastAPI(title="AgentKit — WhatsApp AI Agent", version="2.0.0", lifespan=lifespan, **_docs)
 app.include_router(admin_router)
 
 
