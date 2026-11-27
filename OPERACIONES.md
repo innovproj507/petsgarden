@@ -64,9 +64,11 @@ cd /var/www/vhosts/petsgardenpanama.com/agente.petsgardenpanama.com
 tar xzf /root/backups-pets/code/code-FECHA.tgz && systemctl restart petsgarden-agent
 ```
 
-## Monitoreo externo (recomendado)
+## Monitoreo
 
-Crear un monitor gratuito (UptimeRobot / BetterStack) de tipo *Keyword* sobre `https://agente.petsgardenpanama.com/` que busque el texto `"status":"ok"` cada 5 minutos y avise por correo o WhatsApp. Así se detecta tanto una caída como un token de Meta vencido.
+Un cron en el VPS (`ops/monitor-bot.sh`, instalado en `/usr/local/bin/monitor-pets-bot.sh`) revisa `https://agente.petsgardenpanama.com/` cada 5 minutos. Si no responde `"status":"ok"` (caída, o token de Meta vencido), manda un correo a `reportes@it4nova.cloud` con asunto `[ALERTA]`, lo repite cada 6 horas mientras siga mal y avisa con `[OK]` cuando se recupera. Cambiar el destinatario: variable `TO` en el script.
+
+Limitación: corre en el mismo VPS, así que **no detecta que todo el servidor se caiga**. Para eso, agregar además un monitor gratuito externo (UptimeRobot, tipo *Keyword*, texto `"status":"ok"`).
 
 ## Notas
 
