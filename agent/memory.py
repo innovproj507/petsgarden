@@ -91,6 +91,39 @@ class Conversacion(Base):
     pausado: Mapped[bool] = mapped_column(default=False)
 
 
+class AvisoEquipo(Base):
+    """
+    Avisos que el bot le mando al equipo. Guarda a que cliente corresponde cada uno
+    para que, cuando el equipo CITA el aviso desde su WhatsApp, se sepa a quien contestar.
+    """
+
+    __tablename__ = "avisos_equipo"
+
+    wamid: Mapped[str] = mapped_column(String(200), primary_key=True)
+    telefono_cliente: Mapped[str] = mapped_column(String(50))
+    creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=ahora, index=True)
+
+
+async def guardar_aviso(wamid: str, telefono_cliente: str):
+    """Recuerda a que cliente corresponde un aviso enviado al equipo."""
+    if not wamid:
+        return
+    async with async_session() as session:
+        await session.merge(
+            AvisoEquipo(wamid=wamid, telefono_cliente=telefono_cliente, creado_en=ahora())
+        )
+        await session.commit()
+
+
+async def cliente_de_aviso(wamid: str) -> str | None:
+    """El telefono del cliente al que se refiere un aviso, o None si no se conoce."""
+    if not wamid:
+        return None
+    async with async_session() as session:
+        aviso = await session.get(AvisoEquipo, wamid)
+        return aviso.telefono_cliente if aviso else None
+
+
 async def inicializar_db():
     """Crea las tablas si no existen."""
     async with engine.begin() as conn:
@@ -142,6 +175,13 @@ async def limpiar_eventos_viejos(dias: int = 7):
         await session.commit()
     if resultado.rowcount:
         logger.info(f"Se limpiaron {resultado.rowcount} eventos de mas de {dias} dias")
+
+    # Los avisos al equipo se conservan mas: se puede citar uno viejo dias despues
+    async with async_session() as session:
+        await session.execute(
+            delete(AvisoEquipo).where(AvisoEquipo.creado_en < ahora() - timedelta(days=60))
+        )
+        await session.commit()
 
 
 async def guardar_mensaje(telefono: str, role: str, content: str):

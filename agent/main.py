@@ -19,13 +19,17 @@ from fastapi.responses import PlainTextResponse
 from agent.admin import router as admin_router
 from agent.brain import generar_respuesta, obtener_mensaje_error
 from agent.memory import (
+    cliente_de_aviso,
     esta_pausado,
+    guardar_aviso,
     guardar_mensaje,
     inicializar_db,
     liberar_evento,
     limpiar_eventos_viejos,
     marcar_evento_procesado,
     obtener_historial,
+    pausar_conversacion,
+    reanudar_conversacion,
 )
 from agent.providers import obtener_proveedor
 from agent.providers.base import MensajeEntrante
@@ -51,7 +55,12 @@ PORT = int(os.getenv("PORT", "8000"))
 # cuando un cliente completa los datos de una cotizacion/cita — Meta Cloud API
 # directo no trae ninguna bandeja de mensajes para humanos (ver /admin), asi que
 # esto es lo que reemplaza la notificacion.
-STAFF_WHATSAPP = os.getenv("STAFF_WHATSAPP", "")
+# Solo digitos, sin "+" ni espacios: asi se compara contra el "from" que manda Meta.
+STAFF_WHATSAPP = "".join(c for c in os.getenv("STAFF_WHATSAPP", "") if c.isdigit())
+# Plantilla aprobada por Meta para avisar cuando el equipo no ha escrito en las ultimas
+# 24 h (fuera de esa ventana WhatsApp solo deja mandar plantillas). Ver OPERACIONES.md.
+PLANTILLA_AVISO = os.getenv("META_TEMPLATE_AVISO", "")
+PLANTILLA_IDIOMA = os.getenv("META_TEMPLATE_LANG") or "es"
 if not STAFF_WHATSAPP:
     logger.warning(
         "STAFF_WHATSAPP no esta configurado: nadie va a recibir el aviso cuando el "
@@ -175,6 +184,14 @@ async def webhook_handler(request: Request, tareas: BackgroundTasks):
             logger.info(f"Evento repetido, se ignora: {evento_id}")
             continue
 
+        # Mensajes del equipo (el numero de STAFF_WHATSAPP): no son clientes, son
+        # instrucciones para el bot (responderle a un cliente citando un aviso).
+        if STAFF_WHATSAPP and msg.telefono == STAFF_WHATSAPP:
+            logger.info(f"Mensaje del equipo: {msg.texto}")
+            tareas.add_task(procesar_mensaje_equipo, msg)
+            encolados += 1
+            continue
+
         logger.info(f"Mensaje de {msg.telefono}: {msg.texto}")
         tareas.add_task(procesar_mensaje, msg)
         encolados += 1
@@ -182,25 +199,98 @@ async def webhook_handler(request: Request, tareas: BackgroundTasks):
     return {"status": "ok", "encolados": encolados}
 
 
-async def avisar_al_equipo(telefono_cliente: str, mensaje_cliente: str, respuesta: str):
+async def avisar_al_equipo(telefono_cliente: str, mensaje_cliente: str, respuesta: str | None):
     """
     Le manda un WhatsApp a STAFF_WHATSAPP cuando una conversacion necesita que una
-    persona la revise: el bot no supo responder, o el cliente completo los datos de
-    una cotizacion o cita (ver MARCA_SEGUIMIENTO en brain.py).
+    persona la revise: el bot no supo responder, el cliente completo los datos de una
+    cotizacion o cita (ver MARCA_SEGUIMIENTO en brain.py), o el cliente escribio en una
+    conversacion que ya atiende una persona (respuesta=None).
+
+    El equipo contesta CITANDO este aviso: se guarda su id (wamid) para saber a que
+    cliente corresponde (ver procesar_mensaje_equipo).
     """
     if not STAFF_WHATSAPP:
         logger.warning(f"No se pudo avisar por {telefono_cliente}: falta STAFF_WHATSAPP")
         return
 
-    aviso = (
-        "🔔 Seguimiento en Pets Garden\n\n"
-        f"Cliente: {telefono_cliente}\n"
-        f"Mensaje: {mensaje_cliente}\n\n"
-        f"El bot respondio: {respuesta}"
-    )
-    enviado = await proveedor.enviar_mensaje(STAFF_WHATSAPP, aviso)
+    if respuesta is None:
+        aviso = (
+            f"💬 {telefono_cliente} escribió:\n{mensaje_cliente}\n\n"
+            "Responde citando este mensaje para contestarle."
+        )
+    else:
+        aviso = (
+            "🔔 Seguimiento en Pets Garden\n\n"
+            f"Cliente: {telefono_cliente}\n"
+            f"Mensaje: {mensaje_cliente}\n\n"
+            f"El bot respondio: {respuesta}\n\n"
+            "Responde citando este aviso para contestarle al cliente."
+        )
+
+    ctx: dict = {}
+    enviado = await proveedor.enviar_mensaje(STAFF_WHATSAPP, aviso, ctx)
+
+    # Si el texto libre falla (normalmente porque pasaron mas de 24 h desde que el equipo
+    # le escribio al bot), se usa la plantilla aprobada, que WhatsApp siempre deja enviar.
+    if not enviado and PLANTILLA_AVISO and hasattr(proveedor, "enviar_plantilla"):
+        logger.info("Aviso en texto libre rechazado; se reintenta con la plantilla")
+        ctx = {}
+        enviado = await proveedor.enviar_plantilla(
+            STAFF_WHATSAPP, PLANTILLA_AVISO, [telefono_cliente, mensaje_cliente],
+            PLANTILLA_IDIOMA, ctx,
+        )
+
     if not enviado:
         logger.error(f"No se pudo enviar el aviso de seguimiento (cliente {telefono_cliente})")
+        return
+    await guardar_aviso(ctx.get("wamid", ""), telefono_cliente)
+
+
+AYUDA_EQUIPO = (
+    "Para contestarle a un cliente: mantén presionado su aviso (🔔 o 💬), elige Responder "
+    "y escribe tu mensaje. El bot se pausa con ese cliente.\n"
+    "Para devolverle la conversación al bot: responde al aviso con /bot"
+)
+
+
+async def procesar_mensaje_equipo(msg: MensajeEntrante):
+    """
+    Atiende un mensaje del numero del equipo. Si CITA un aviso, el texto se reenvia al
+    cliente de ese aviso y el bot se pausa con el. Con "/bot" citando un aviso, el bot
+    retoma la conversacion.
+    """
+    async def decir(texto: str):
+        await proveedor.enviar_mensaje(STAFF_WHATSAPP, texto)
+
+    try:
+        texto = msg.texto.strip()
+        cliente = await cliente_de_aviso(msg.contexto.get("respondiendo_a", ""))
+
+        if not cliente:
+            await decir(
+                "No sé a qué cliente va ese mensaje: cítalo sobre uno de mis avisos.\n\n"
+                + AYUDA_EQUIPO
+            )
+            return
+
+        if texto.lower() in ("/bot", "/reanudar"):
+            await reanudar_conversacion(cliente)
+            await decir(f"✅ El bot vuelve a atender a {cliente}.")
+            return
+
+        # Reenviar a mano pausa el bot, igual que el panel /admin
+        enviado = await proveedor.enviar_mensaje(cliente, texto)
+        if not enviado:
+            await decir(
+                f"⚠️ No se pudo enviar a {cliente}. Si pasaron más de 24 h desde su último "
+                "mensaje, WhatsApp no deja escribirle."
+            )
+            return
+        await guardar_mensaje(cliente, "assistant", texto)
+        await pausar_conversacion(cliente)
+        await decir(f"✅ Enviado a {cliente}. El bot queda en pausa con este cliente (/bot para reactivarlo).")
+    except Exception as e:  # noqa: BLE001
+        logger.exception(f"Error atendiendo el mensaje del equipo: {e}")
 
 
 async def procesar_mensaje(msg: MensajeEntrante):
@@ -223,6 +313,8 @@ async def procesar_mensaje(msg: MensajeEntrante):
                     f"Conversacion con {msg.telefono} pausada (la atiende una persona); "
                     "no se responde automaticamente"
                 )
+                # Sin esto el cliente le contestaria a la persona y nadie se enteraria
+                await avisar_al_equipo(msg.telefono, msg.texto, None)
                 return
 
             # El historial se lee ANTES de guardar el mensaje actual: brain.py agrega

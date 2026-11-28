@@ -102,7 +102,12 @@ class ProveedorMeta(ProveedorWhatsApp):
                             mensaje_id=msg.get("id", ""),
                             # Meta solo entrega mensajes entrantes por este canal
                             es_propio=False,
-                            contexto={"evento_id": msg.get("id", "")},
+                            contexto={
+                                "evento_id": msg.get("id", ""),
+                                # Si el mensaje "responde" (cita) a otro, aca viene el id del
+                                # citado. Asi el equipo contesta citando un aviso.
+                                "respondiendo_a": (msg.get("context") or {}).get("id", ""),
+                            },
                         )
                     )
         return mensajes
@@ -112,10 +117,62 @@ class ProveedorMeta(ProveedorWhatsApp):
     async def enviar_mensaje(
         self, telefono: str, mensaje: str, contexto: dict | None = None
     ) -> bool:
-        """Envia un mensaje de texto por la Cloud API. Meta no necesita el contexto."""
+        """
+        Envia un mensaje de texto por la Cloud API.
+
+        Si se pasa un dict en "contexto", al enviar bien se le agrega "wamid" (el id del
+        mensaje enviado en WhatsApp): sirve para reconocer cuando el equipo cita un aviso.
+        """
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": telefono,
+            "type": "text",
+            "text": {"body": mensaje},
+        }
+        wamid = await self._post_mensaje(payload)
+        if wamid is None:
+            return False
+        if contexto is not None:
+            contexto["wamid"] = wamid
+        return True
+
+    async def enviar_plantilla(
+        self, telefono: str, nombre: str, parametros: list[str], idioma: str = "es",
+        contexto: dict | None = None,
+    ) -> bool:
+        """
+        Envia una plantilla aprobada por Meta. Es la unica forma de escribirle a alguien
+        que no ha escrito en las ultimas 24 horas. Los parametros llenan {{1}}, {{2}}...
+        """
+        # Meta rechaza parametros con saltos de linea, tabuladores o muchos espacios seguidos
+        limpios = [" ".join(str(p).split())[:500] or "-" for p in parametros]
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": telefono,
+            "type": "template",
+            "template": {
+                "name": nombre,
+                "language": {"code": idioma},
+                "components": [
+                    {
+                        "type": "body",
+                        "parameters": [{"type": "text", "text": p} for p in limpios],
+                    }
+                ],
+            },
+        }
+        wamid = await self._post_mensaje(payload)
+        if wamid is None:
+            return False
+        if contexto is not None:
+            contexto["wamid"] = wamid
+        return True
+
+    async def _post_mensaje(self, payload: dict) -> str | None:
+        """POST a /messages. Retorna el wamid si salio bien, None si fallo."""
         if not self.access_token or not self.phone_number_id:
             logger.error("No se puede enviar: faltan META_ACCESS_TOKEN o META_PHONE_NUMBER_ID")
-            return False
+            return None
 
         url = f"https://graph.facebook.com/{self.api_version}/{self.phone_number_id}/messages"
 
@@ -123,12 +180,7 @@ class ProveedorMeta(ProveedorWhatsApp):
             async with httpx.AsyncClient(timeout=30.0) as cliente:
                 r = await cliente.post(
                     url,
-                    json={
-                        "messaging_product": "whatsapp",
-                        "to": telefono,
-                        "type": "text",
-                        "text": {"body": mensaje},
-                    },
+                    json=payload,
                     headers={
                         "Authorization": f"Bearer {self.access_token}",
                         "Content-Type": "application/json",
@@ -136,13 +188,16 @@ class ProveedorMeta(ProveedorWhatsApp):
                 )
         except httpx.HTTPError as e:
             logger.error(f"Error de red hablando con Meta: {e}")
-            return False
+            return None
 
         if r.status_code == 200:
-            return True
+            try:
+                return (r.json().get("messages") or [{}])[0].get("id") or ""
+            except (ValueError, AttributeError):
+                return ""
 
         logger.error(f"Meta rechazo el envio [{r.status_code}]: {r.text[:500]}")
-        return False
+        return None
 
     # ── Diagnostico ──────────────────────────────────────────────────────
 
