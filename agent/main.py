@@ -175,7 +175,20 @@ async def webhook_handler(request: Request, tareas: BackgroundTasks):
 
     encolados = 0
     for msg in mensajes:
-        if msg.es_propio or not msg.texto.strip():
+        if msg.es_propio:
+            continue
+
+        # Audio, foto, ubicacion...: el bot solo lee texto. Se le avisa al cliente una vez
+        # por mensaje (con el mismo control de duplicados) en vez de ignorarlo en silencio.
+        if msg.contexto.get("no_texto") and not msg.texto.strip():
+            evento_id = msg.contexto.get("evento_id") or msg.mensaje_id
+            if evento_id and not await marcar_evento_procesado(evento_id):
+                continue
+            if not (STAFF_WHATSAPP and msg.telefono == STAFF_WHATSAPP):
+                tareas.add_task(responder_no_texto, msg)
+            continue
+
+        if not msg.texto.strip():
             continue
 
         # La entrega es "al menos una vez": el mismo evento puede llegar dos veces
@@ -291,6 +304,25 @@ async def procesar_mensaje_equipo(msg: MensajeEntrante):
         await decir(f"✅ Enviado a {cliente}. El bot queda en pausa con este cliente (/bot para reactivarlo).")
     except Exception as e:  # noqa: BLE001
         logger.exception(f"Error atendiendo el mensaje del equipo: {e}")
+
+
+MENSAJE_SOLO_TEXTO = (
+    "Por ahora solo puedo leer mensajes de texto. ¿Podrías escribirme tu consulta? "
+    "Si prefieres, una persona del equipo te atenderá en cuanto pueda."
+)
+
+
+async def responder_no_texto(msg: MensajeEntrante):
+    """Contesta a un audio/foto/etc. y, si la conversacion la atiende una persona, avisa al equipo."""
+    try:
+        if await esta_pausado(msg.telefono):
+            await avisar_al_equipo(
+                msg.telefono, f"[envio un mensaje de tipo {msg.contexto.get('no_texto')}]", None
+            )
+            return
+        await proveedor.enviar_mensaje(msg.telefono, MENSAJE_SOLO_TEXTO, msg.contexto)
+    except Exception as e:  # noqa: BLE001
+        logger.exception(f"Error respondiendo a un mensaje no-texto de {msg.telefono}: {e}")
 
 
 async def procesar_mensaje(msg: MensajeEntrante):

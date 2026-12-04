@@ -27,7 +27,12 @@ class ProveedorMeta(ProveedorWhatsApp):
         self.phone_number_id = os.getenv("META_PHONE_NUMBER_ID", "")
         # Mismo cuidado que en zernio.py: una variable declarada pero vacia en el .env
         # devuelve "" y no el default, asi que se usa "or".
-        self.verify_token = os.getenv("META_VERIFY_TOKEN") or "agentkit-verify"
+        # En produccion el token de verificacion y el secreto son obligatorios: sin ellos
+        # el webhook quedaria abierto (o verificable con un valor adivinable).
+        self.es_produccion = os.getenv("ENVIRONMENT", "development") == "production"
+        self.verify_token = os.getenv("META_VERIFY_TOKEN") or (
+            "" if self.es_produccion else "agentkit-verify"
+        )
         self.app_secret = os.getenv("META_APP_SECRET", "")
         self.api_version = os.getenv("META_API_VERSION") or "v25.0"
 
@@ -36,10 +41,18 @@ class ProveedorMeta(ProveedorWhatsApp):
                 "Faltan META_ACCESS_TOKEN o META_PHONE_NUMBER_ID: el agente no va a poder responder"
             )
         if not self.app_secret:
-            logger.warning(
-                "META_APP_SECRET no esta configurado: los webhooks NO se verifican. "
-                "Sirve para probar, pero no lo dejes asi en produccion."
-            )
+            if self.es_produccion:
+                logger.error(
+                    "META_APP_SECRET no esta configurado en produccion: se RECHAZAN todos "
+                    "los webhooks hasta que se configure."
+                )
+            else:
+                logger.warning(
+                    "META_APP_SECRET no esta configurado: los webhooks NO se verifican. "
+                    "Sirve para probar, pero no lo dejes asi en produccion."
+                )
+        if not self.verify_token:
+            logger.error("META_VERIFY_TOKEN no esta configurado en produccion: Meta no podra verificar el webhook")
 
     # ── Recibir ──────────────────────────────────────────────────────────
 
@@ -50,8 +63,12 @@ class ProveedorMeta(ProveedorWhatsApp):
         """
         params = request.query_params
         if (
-            params.get("hub.mode") == "subscribe"
-            and params.get("hub.verify_token") == self.verify_token
+            self.verify_token
+            and params.get("hub.mode") == "subscribe"
+            and hmac.compare_digest(
+                str(params.get("hub.verify_token", "")).encode("utf-8"),
+                self.verify_token.encode("utf-8"),
+            )
         ):
             return params.get("hub.challenge") or ""
         return None
@@ -59,6 +76,9 @@ class ProveedorMeta(ProveedorWhatsApp):
     async def verificar_firma(self, request: Request) -> bool:
         """Compara el header X-Hub-Signature-256 contra el HMAC-SHA256 del cuerpo crudo."""
         if not self.app_secret:
+            if self.es_produccion:
+                logger.warning("Webhook rechazado: falta META_APP_SECRET en produccion")
+                return False
             return True  # modo pruebas, ya se advirtio al arrancar
 
         cabecera = request.headers.get("X-Hub-Signature-256", "")
@@ -94,7 +114,24 @@ class ProveedorMeta(ProveedorWhatsApp):
                 value = change.get("value") or {}
                 for msg in value.get("messages", []):
                     if msg.get("type") != "text":
-                        continue  # por ahora solo texto
+                        # Audio, foto, ubicacion, etc.: no se procesan, pero main.py le
+                        # avisa al cliente en vez de dejarlo sin respuesta. Las reacciones
+                        # no merecen respuesta.
+                        if msg.get("type") in ("reaction", "unsupported", "system"):
+                            continue
+                        mensajes.append(
+                            MensajeEntrante(
+                                telefono=msg.get("from", ""),
+                                texto="",
+                                mensaje_id=msg.get("id", ""),
+                                es_propio=False,
+                                contexto={
+                                    "evento_id": msg.get("id", ""),
+                                    "no_texto": msg.get("type", ""),
+                                },
+                            )
+                        )
+                        continue
                     mensajes.append(
                         MensajeEntrante(
                             telefono=msg.get("from", ""),
